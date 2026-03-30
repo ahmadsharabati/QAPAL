@@ -215,6 +215,7 @@ def _load_json_files(patterns: List[str]) -> List[dict]:
                 with open(path) as f:
                     data = json.load(f)
                     data["_source"] = path
+                    data["_plan_path"] = path
                     items.append(data)
             except Exception as e:
                 log.warning("could not load %s: %s", path, e)
@@ -360,8 +361,18 @@ async def cmd_plan(args):
     for tc in test_cases:
         tc_id = tc.get("id", "unknown")
         try:
-            plan = planner.create_plan(tc, cache_key=tc_id)
             path = output_dir / f"{tc_id}_plan.json"
+            if path.exists():
+                try:
+                    with open(path, "r") as f:
+                        if json.load(f).get("_locked"):
+                            log.info("  🔒 %s is locked by AI Reviewer (skipped) → %s", tc_id, path)
+                            ok += 1
+                            continue
+                except Exception:
+                    pass
+
+            plan = planner.create_plan(tc, cache_key=tc_id)
             with open(path, "w") as f:
                 json.dump(plan, f, indent=2)
             log.info("  ✓ %s  (%d steps)  → %s", tc_id, len(plan.get("steps", [])), path)
@@ -457,8 +468,9 @@ async def cmd_run(args):
         ts          = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         report_path = output_dir / f"report_{ts}.json"
         summary_data = {"total": len(results), "passed": passed, "failed": failed, "duration_ms": duration}
+        run_id = f"run_{ts}"
         with open(report_path, "w") as f:
-            json.dump({"summary": summary_data, "results": results, "generated_at": datetime.now(timezone.utc).isoformat()}, f, indent=2)
+            json.dump({"run_id": run_id, "summary": summary_data, "results": results, "generated_at": datetime.now(timezone.utc).isoformat()}, f, indent=2)
         html_path = _write_html_report(report_path, results, summary_data)
         log.info("   report  → %s", report_path)
         log.info("   html    → %s", html_path)
@@ -618,7 +630,20 @@ async def cmd_prd_run(args):
                     prefixed_id = f"{prd_slug}-{tc_id}"
                     p = {**p, "test_id": prefixed_id}
                     tc_id = prefixed_id
+                
                 path = output_dir / f"{tc_id}_plan.json"
+                if path.exists():
+                    try:
+                        with open(path, "r") as f:
+                            old = json.load(f)
+                            if old.get("_locked"):
+                                log.info("  🔒 %s is locked by AI Reviewer (skipped overwrite) → %s", tc_id, path)
+                                valid_plans.append(old)
+                                continue
+                    except Exception:
+                        pass
+                
+                p["_plan_path"] = str(path)
                 with open(path, "w") as f:
                     json.dump(p, f, indent=2)
                 log.info("  ✓ %s  (%d steps)  → %s", tc_id, len(p.get("steps", [])), path)
@@ -682,8 +707,9 @@ async def cmd_prd_run(args):
     ts          = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     report_path  = report_dir / f"prd_report_{ts}.json"
     summary_data = {"total": len(all_results), "passed": passed, "failed": failed, "duration_ms": duration}
+    run_id = f"run_{ts}"
     with open(report_path, "w") as f:
-        json.dump({"summary": summary_data, "results": all_results, "generated_at": datetime.now(timezone.utc).isoformat()}, f, indent=2)
+        json.dump({"run_id": run_id, "summary": summary_data, "results": all_results, "generated_at": datetime.now(timezone.utc).isoformat()}, f, indent=2)
     html_path = _write_html_report(report_path, all_results, summary_data)
     log.info("   report  → %s", report_path)
     log.info("   html    → %s", html_path)
@@ -1158,6 +1184,7 @@ async def cmd_scan(args):
         for p in valid_plans:
             tc_id = p.get("test_id", "unknown")
             path = plans_dir / f"{tc_id}.json"
+            p["_plan_path"] = str(path)
             with open(path, "w") as f:
                 json.dump(p, f, indent=2)
 
@@ -1500,6 +1527,118 @@ async def cmd_graph(args):
     return 0
 
 
+# ── Review command ────────────────────────────────────────────────────
+
+async def cmd_review(args):
+    from reviewer import PlanReviewer
+    ai = _get_ai_client()
+    if not ai:
+        log.error("QAPAL_AI_PROVIDER environment variable is required for review.")
+        return 1
+
+    db = LocatorDB()
+    reviewer = PlanReviewer(db, ai, app_repo=getattr(args, "app_repo", None))
+    
+    if getattr(args, "audit_dropped", False):
+        log.info("\n [review] Auditing Dropped Plans")
+        dropped_dir = Path("plans/dropped")
+        if dropped_dir.exists():
+            dropped = list(dropped_dir.glob("*.json"))
+            if not dropped:
+                log.info("   No plans in dropped quarantine.")
+            for f in dropped:
+                log.info("   - %s", f.name)
+        else:
+            log.info("   'plans/dropped' directory does not exist.")
+        db.close()
+        return 0
+
+    dry_run  = getattr(args, "dry_run", False)
+    plan_dir = getattr(args, "plan_dir", None)
+    rerun    = getattr(args, "rerun", False)
+
+    log.info("\n [review] Starting Post-Run Analysis on %s%s",
+             args.results, "  [dry-run]" if dry_run else "")
+    reviewer.review_run(args.results, dry_run=dry_run, plan_dir=plan_dir)
+
+    if rerun and not dry_run:
+        import glob as _glob
+        log.info("\n [review] Re-running patched plans...")
+        report = json.loads(Path(args.results).read_text())
+        patched_ids = {
+            r["test_id"] for r in report.get("results", [])
+            if r.get("status") == "fail"
+        }
+        plan_search_dir = plan_dir or "plans"
+        patched_plans = []
+        for tid in patched_ids:
+            for pat in [f"{plan_search_dir}/{tid}.json", f"{plan_search_dir}/{tid}_plan.json"]:
+                for path in _glob.glob(pat):
+                    try:
+                        plan = json.loads(Path(path).read_text())
+                        if not plan.get("_skip") and not plan.get("_dropped"):
+                            plan["_plan_path"] = path
+                            patched_plans.append(plan)
+                    except Exception:
+                        pass
+                    break
+
+        if patched_plans:
+            from executor import Executor
+            from state_graph import StateGraph
+            sg = StateGraph(db)
+            headless_mode = True if getattr(args, "headless", False) else None
+            async with Executor(db, headless=headless_mode, ai_client=ai, state_graph=sg) as exc:
+                for plan in patched_plans:
+                    tc_id = plan.get("test_id", "?")
+                    result = await exc.run(plan)
+                    icon = "✓" if result["status"] == "pass" else "✗"
+                    log.info("  %s %s %s  (%dms)", tc_id, icon, result["status"], result["duration_ms"])
+        else:
+            log.info("   No patched plans found to re-run.")
+
+    db.close()
+    return 0
+
+
+async def cmd_rollback(args):
+    log.info("\n [rollback] QAPAL Plan Rollback")
+    backup_dir = Path("plans/backups")
+    if not backup_dir.exists():
+        log.error("   No backups directory found: %s", backup_dir)
+        return 1
+
+    if getattr(args, "list", False):
+        log.info("   Available backups:")
+        backups = sorted(backup_dir.glob("*.json"))
+        for b in backups:
+            log.info("     %s", b.name)
+        return 0
+
+    plan_id = args.plan
+    if not plan_id:
+        log.error("   --plan <test_id> is required for rollback.")
+        return 1
+
+    ts = getattr(args, "to", None)
+    if ts:
+        candidates = list(backup_dir.glob(f"{plan_id}_plan_{ts}.json"))
+    else:
+        candidates = sorted(backup_dir.glob(f"{plan_id}_plan_*.json"))
+
+    if not candidates:
+        log.error("   No suitable backup found for plan '%s'%s", plan_id, f" at time '{ts}'" if ts else "")
+        return 1
+
+    target_backup = candidates[-1]  # Latest matched
+    dest = Path("plans") / f"{plan_id}_plan.json"
+    
+    import shutil
+    shutil.copy2(target_backup, dest)
+    log.info("   Restored %s successfully from %s", dest.name, target_backup.name)
+    return 0
+
+
 # ── Explore command ───────────────────────────────────────────────────
 
 async def cmd_explore(args):
@@ -1813,6 +1952,28 @@ def main():
     p.add_argument("--static", action="store_true",
                    help="Static audit only — use locator DB, no browser or vision")
 
+    # review
+    p = sub.add_parser("review", help="Post-run AI failure analysis and test repair")
+    p.add_argument("--results", "-r", required=True, help="Path to the executor run report JSON")
+    p.add_argument("--plan-dir", dest="plan_dir", metavar="DIR",
+                   help="Directory containing plan JSON files (auto-detected from report if omitted)")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="Print decisions without modifying any files")
+    p.add_argument("--rerun", action="store_true",
+                   help="Re-execute patched plans immediately after review")
+    p.add_argument("--headless", "-H", action="store_true",
+                   help="Headless browser mode for --rerun")
+    p.add_argument("--app-repo", dest="app_repo", metavar="DIR",
+                   help="Path to tested app's git repo for commit correlation (optional, off by default)")
+    p.add_argument("--audit-dropped", dest="audit_dropped", action="store_true",
+                   help="List plans currently in the dropped/ quarantine")
+
+    # rollback
+    p = sub.add_parser("rollback", help="Restore prior versions of test plans")
+    p.add_argument("--plan", help="Test ID to rollback")
+    p.add_argument("--list", action="store_true", help="List available backups")
+    p.add_argument("--to", help="Timestamp (YYYYMMDDTHHMMSS) to restore to")
+
     # status
     sub.add_parser("status", help="Show DB and AI client status")
 
@@ -1848,6 +2009,10 @@ def main():
             return asyncio.run(cmd_scan(args))
         elif args.cmd == "status":
             return asyncio.run(cmd_status(args))
+        elif args.cmd == "review":
+            return asyncio.run(cmd_review(args))
+        elif args.cmd == "rollback":
+            return asyncio.run(cmd_rollback(args))
         elif args.cmd == "graph":
             return asyncio.run(cmd_graph(args))
         elif args.cmd == "graph-crawl":

@@ -1382,10 +1382,22 @@ class Executor:
             "network_failures": _network_failures,
             "js_exceptions":    _js_exceptions,
         }
+        
+        failure_reason = None
+        if not passed:
+            if failed_step:
+                failure_reason = failed_step.get("reason", "Unknown step failure")
+            else:
+                failure_reason = next((a.get("reason") for a in assertion_results if a.get("status") == "fail"), "Unknown assertion failure")
+
         return {
+            "test_id":               tc_id,
             "id":                    tc_id,
             "name":                  tc_name,
+            "route":                 test_case.get("url", "global"),
+            "plan_path":             test_case.get("_plan_path"),
             "status":                "pass" if passed else "fail",
+            "error":                 failure_reason,
             "steps":                 step_results,
             "assertions":            assertion_results,
             "duration_ms":           int((time.monotonic() - start) * 1000),
