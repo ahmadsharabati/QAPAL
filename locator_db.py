@@ -661,6 +661,9 @@ class LocatorDB:
     def all_states(self) -> List[dict]:
         return self._states.all()
 
+    def get_nav_graph(self) -> List[dict]:
+        return self._transitions.all()
+
     # ── Stats ─────────────────────────────────────────────────────────
 
     def stats(self) -> dict:

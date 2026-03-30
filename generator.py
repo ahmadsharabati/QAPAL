@@ -10,6 +10,7 @@ import os
 import re
 from datetime import datetime, timezone
 from typing import List, Optional
+import hashlib
 
 from locator_db import LocatorDB, DYNAMIC_ID_RE as _DYNAMIC_ID_RE
 from planner import PlanningError, _format_locators, _format_semantic_contexts, _parse_plan
@@ -574,7 +575,34 @@ class TestGenerator:
             neg_plans = self._generate_negative_plans(positive_plans, locators, urls)
             positive_plans.extend(neg_plans)
 
+        for p in positive_plans:
+            self._inject_step_ids(p)
+
         return positive_plans
+
+    @staticmethod
+    def _inject_step_ids(plan: dict) -> dict:
+        """
+        Add a stable _step_id to every step. The ID is a deterministic hash of
+        the step's semantic content (action + selector + value). Identical steps
+        in identical positions get identical IDs — plans are diffable across runs.
+        """
+        counts = {}
+        for step in plan.get("steps", []):
+            content = {
+                "action":   step.get("action"),
+                "selector": step.get("selector"),
+                "value":    step.get("value"),
+                "key":      step.get("key"),
+                "label":    step.get("label"),
+            }
+            c_str = json.dumps(content, sort_keys=True, ensure_ascii=False)
+            counts[c_str] = counts.get(c_str, 0) + 1
+            content["_occurrence"] = counts[c_str]
+            
+            canonical = json.dumps(content, sort_keys=True, ensure_ascii=False)
+            step["_step_id"] = hashlib.sha1(canonical.encode()).hexdigest()[:12]
+        return plan
 
     # ── Negative + boundary test generation ───────────────────────────
 

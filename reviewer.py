@@ -508,7 +508,25 @@ class PlanReviewer:
         
         if dtype == "report_bug":
             plan["_known_bug"] = True
-            
+            plan["_bug_severity"] = decision.get("bug_severity", "unknown")
+            plan["_bug_title"]    = decision.get("bug_title", decision.get("reason", ""))
+
+            # Write a bug report artifact to plans/bugs/<test_id>_bug.json
+            bug_dir = p.parent / "bugs"
+            bug_dir.mkdir(parents=True, exist_ok=True)
+            bug_artifact = {
+                "test_id":            decision.get("test_id"),
+                "detected_at":        datetime.now(timezone.utc).isoformat(),
+                "plan_path":          str(p),
+                "title":              decision.get("bug_title", ""),
+                "severity":           decision.get("bug_severity", "unknown"),
+                "category":           decision.get("bug_category", "unknown"),
+                "description":        decision.get("bug_description", decision.get("reason", "")),
+                "reason":             decision.get("reason", ""),
+            }
+            self._write_atomically(bug_dir / f"{p.stem}_bug.json", bug_artifact)
+            log.info("    Bug report → %s", bug_dir / f"{p.stem}_bug.json")
+
         elif dtype == "skip_run":
             plan["_skip"] = True
             
